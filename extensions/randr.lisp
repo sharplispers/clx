@@ -40,6 +40,7 @@
           rr-add-output-mode
           rr-delete-output-mode
           rr-get-crtc-info
+          rr-set-crtc-config
           rr-get-crtc-gamma-size
           rr-get-crtc-gamma
           rr-set-crtc-gamma
@@ -85,6 +86,9 @@
           rr-panning-border-bottom
           rr-panning-border-right
           rr-panning
+          rr-mode-info-id
+          rr-mode-info-width
+          rr-mode-info-height
           make-rr-transform
           ))
 
@@ -875,7 +879,8 @@ values consisting of:
        (sequence-get :result-type result-type :index pos-start :length pos-outputs)))))
 
 (defun rr-set-crtc-config (display crtc timestamp config-timestamp x y mode rotation output-list)
-"Rotation can be a rotation mask or list of rotation keys."
+  "Set CRTC's mode, position, rotation and outputs. Return status and timestamp.
+ROTATION is a mask or list of rotation keys. MODE 0 with no outputs disables CRTC."
   (let ((rot-mask (if (consp rotation) (make-rotation-mask rotation) rotation))
         (seq (coerce output-list 'vector)))
     (with-buffer-request-and-reply (display (randr-opcode display) nil :sizes (8 16 32))
@@ -883,8 +888,8 @@ values consisting of:
                                     (card32 crtc)
                                     (card32 timestamp)
                                     (card32 config-timestamp)
-                                    (card16 x)
-                                    (card16 y)
+                                    (int16 x)
+                                    (int16 y)
                                     (card32 mode)
                                     (card16 rot-mask)
                                     (pad16)
@@ -957,57 +962,48 @@ values consisting of:
          (string-get name-bytes name-start))))))
 
 
-;; (defun rr-set-crtc-transform (display crtc transform &key filter-name filter-parameters)
-;;   "FIXME:Transfrom may be a list or vector of length 9.  ?perhaps allow length 6?"
-;;   (let ((seq (if filter-parameters (coerce filter-parameters 'vector) nil ))
-;;      (param-length (length filter-parameters))
-;;      (name-length (length filter-name)))
-;;     (declare ;(type vector seq)
-;;           (type card16 param-length)
-;;           (type display display)
-;;           (type string filter-name))
-;;     (with-buffer-request (display (randr-opcode display))
-;;       (data +rr-setcrtctransform+)
-;;       (card32 crtc)
-;;       (card16 param-length)
-;;       (pad16)
-;;       (rr-transform transform)
-;;       (card16 name-length)
-;;       (pad16)
-;;       (string filter-name)
-;; ;      ((sequence :format card32) seq)
-
-
-;;       ;((sequence :format card32) seq)
-;;       )))
+(defun rr-set-crtc-transform (display crtc transform &key (filter-name "") filter-parameters)
+  "Set the pending TRANSFORM of CRTC. Use RR-SET-CRTC-CONFIG to apply it.
+Create TRANSFORM with MAKE-RR-TRANSFORM using raw 16.16 fixed-point words.
+FILTER-PARAMETERS is a sequence of signed 16.16 fixed-point integers."
+  (let ((name-length (length filter-name)))
+    (with-buffer-request (display (randr-opcode display) :sizes (32) :length 48)
+      (data +rr-setcrtctransform+)
+      (card32 crtc)
+      (card32 (rr-transform-x transform) (rr-transform-y transform) (rr-transform-z transform)
+              (rr-transform-i transform) (rr-transform-j transform) (rr-transform-k transform)
+              (rr-transform-d transform) (rr-transform-e transform) (rr-transform-f transform))
+      (card16 name-length)
+      (pad16)
+      (progn
+       (card16-put 2 (+ (ceiling (+ 48 name-length) 4) (length filter-parameters)))
+       (string-put 48 filter-name :appending t)
+       (write-sequence-int32 %buffer (buffer-boffset %buffer) filter-parameters)))))
 
 
 (defun rr-get-crtc-transform (display crtc &key (result-type 'list))
-  ""
+  "Return the pending transform, support flag, current transform words,
+and the pending and current filter names and signed parameter sequences."
   (with-buffer-request-and-reply (display (randr-opcode display) nil :sizes (8 16 32))
                                  ((data +rr-getcrtctransform+)
                                   (card32 crtc))
-    (let* ((pend-name        (card16-get 88))
-           (pend-num-params (card16-get 90))
-           (pad-pend (- 4 (mod pend-name 4)))
-           (pad-pend-start (index+ 96 pend-name pad-pend))
-           (cur-name         (card16-get 92))
-           (cur-num-params   (card16-get 94))
-           (pad-cur (- 4 (mod cur-name 4)))
-           (cur-name-start (index+ pad-pend-start (index* 4 pend-num-params)))
-           (cur-param-start (index+ cur-name-start cur-name pad-cur))
-           )
-      (declare (type card16 pend-name cur-name))
+    (let* ((pending-name-length (card16-get 88))
+           (pending-parameter-count (card16-get 90))
+           (current-name-length (card16-get 92))
+           (current-parameter-count (card16-get 94))
+           (pending-parameter-start (index+ 96 (lround pending-name-length)))
+           (current-name-start (index+ pending-parameter-start (index* 4 pending-parameter-count)))
+           (current-parameter-start (index+ current-name-start (lround current-name-length))))
       (values
        (rr-transform-get 8)
-       ;(sequence-get :result-type result-type :length 9 :index 8)
        (card8-get 44)
        (sequence-get :result-type result-type :length 9 :index 48)
-       (string-get pend-name 96)
-       (sequence-get :result-type result-type :length pend-num-params :index pad-pend-start)
-       (string-get cur-name cur-name-start)
-       (sequence-get :result-type result-type :length cur-num-params :index cur-param-start )
-  ))))
+       (string-get pending-name-length 96)
+       (sequence-get :format int32 :result-type result-type :length pending-parameter-count
+                     :index pending-parameter-start)
+       (string-get current-name-length current-name-start)
+       (sequence-get :format int32 :result-type result-type :length current-parameter-count
+                     :index current-parameter-start)))))
 
 
 ;; (defun rr-get-panning (display crtc)
@@ -1062,31 +1058,27 @@ values consisting of:
 
 
 (defun rr-get-providers (window)
-""
+  "Return the configuration timestamp, provider count and list of provider IDs."
   (let ((display (window-display window)))
-      (with-buffer-request-and-reply (display (randr-opcode display) nil :sizes (8 16 32))
-                                     ((data +rr-getproviders+)
-                                      (window window))
-        (values
-         (card32-get 8)  ; timestamp
-         (card16-get 12) ; num providers
-        ; (string-get 1256 14) ; checking if this is supposed to return anything besides just num
-        ; (sequence-get :index 46 :length (card16-get 12) :format card8 :result-type 'list )
-         ))))
+    (with-buffer-request-and-reply (display (randr-opcode display) nil :sizes (8 16 32))
+                                   ((data +rr-getproviders+)
+                                    (window window))
+      (let ((count (card16-get 12)))
+        (values (card32-get 8) count
+                (sequence-get :result-type 'list :length count :index +replysize+))))))
 
 (defun rr-get-provider-info (display provider config-timestamp)
-""
+  "Return timestamp, capabilities, CRTC count, output count, association count and name."
   (with-buffer-request-and-reply (display (randr-opcode display) nil :sizes (8 16 32))
                                  ((data +rr-getproviderinfo+)
                                   (card32 provider)
                                   (card32 config-timestamp))
-    (values
-     (card32-get 8)  ;timestamp
-     (card32-get 12) ; capabilities
-     (card16-get 16) ; num crtcs
-     (card16-get 18) ; num outputs
-     (card16-get 20) ; num associated providers
-     (string-get (card16-get 22) 56))))
+    (let* ((crtcs (card16-get 16))
+           (outputs (card16-get 18))
+           (associations (card16-get 20))
+           (name-start (index+ +replysize+ (index* 4 (+ crtcs outputs (* 2 associations))))))
+      (values (card32-get 8) (card32-get 12) crtcs outputs associations
+              (string-get (card16-get 22) name-start)))))
 
 (defun rr-set-provider-output-source (display provider source-provider config-timestamp)
   (with-buffer-request (display (randr-opcode display))
